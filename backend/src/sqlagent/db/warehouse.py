@@ -31,6 +31,7 @@ class QueryResult:
     truncated: bool
     elapsed_ms: int
     tables: list[str] = field(default_factory=list)
+    limited: bool = False
 
     @property
     def row_count(self) -> int:
@@ -127,6 +128,7 @@ class Warehouse:
             truncated=truncated,
             elapsed_ms=elapsed,
             tables=guarded.tables,
+            limited=guarded.limited,
         )
 
     def close(self) -> None:

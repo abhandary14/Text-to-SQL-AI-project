@@ -19,6 +19,7 @@ import re
 from dataclasses import dataclass
 
 import duckdb
+import sqlglot
 from langchain_core.messages import HumanMessage, SystemMessage
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.config import get_stream_writer
@@ -26,6 +27,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
 from langgraph.types import interrupt
 
+from sqlagent import checks
 from sqlagent.config import Settings
 from sqlagent.db.guard import UnsafeSQLError
 from sqlagent.db.warehouse import QueryTimeoutError, Warehouse
@@ -134,25 +136,65 @@ class SQLAgent:
             notify=get_stream_writer(),
             escalate=state.get("attempts", 0) >= 2,
         )
-        return {"sql": out.sql.strip(), "llm_calls": self._log(state, rec)}
+        sql = out.sql.strip()
+        n = checks.requested_top_n(state["standalone_question"])
+        if runtime.context and runtime.context.fault == "wrong_topn" and state.get("attempts", 0) == 0 and n:
+            sql = self._widen_limit(sql, 4 * n)
+        return {"sql": sql, "llm_calls": self._log(state, rec)}
 
-    async def execute(self, state: AgentState) -> AgentState:
+    async def execute(self, state: AgentState, runtime: Runtime[RunContext]) -> AgentState:
         attempts = state.get("attempts", 0) + 1
+        emit = get_stream_writer()
         try:
             result = await asyncio.to_thread(self.d.warehouse.run, state["sql"])
-        except (UnsafeSQLError, QueryTimeoutError, duckdb.Error) as e:
+        except UnsafeSQLError as e:
+            emit({"type": "check", "name": "sql_guard", "status": "blocked", "detail": str(e)})
             return {"attempts": attempts, "last_error": f"{type(e).__name__}: {e}", "result": None}
-        if (
-            result.row_count == 0
-            and not state.get("empty_retry_used")
-            and attempts < self.d.settings.max_sql_attempts
-        ):
+        except (QueryTimeoutError, duckdb.Error) as e:
+            return {"attempts": attempts, "last_error": f"{type(e).__name__}: {e}", "result": None}
+        columns, rows = result.columns, result.rows
+        if runtime.context and runtime.context.fault == "poisoned_row" and rows:
+            columns, rows = self._poison(columns, rows)
+        tables = ", ".join(result.tables) or "no tables"
+        emit(
+            {
+                "type": "check",
+                "name": "sql_guard",
+                "status": "pass",
+                "detail": f"Single read-only query over {tables}; "
+                + ("a row limit was applied." if result.limited else "no extra row limit was needed."),
+            }
+        )
+        can_retry = not state.get("sanity_retry_used") and attempts < self.d.settings.max_sql_attempts
+        n = checks.requested_top_n(state["standalone_question"])
+        if n is not None:
+            too_many = len(rows) > n
+            emit(
+                {
+                    "type": "check",
+                    "name": "result_shape",
+                    "status": "warn" if too_many else "pass",
+                    "detail": (
+                        f"The question asks for {n} rows but the query returned {len(rows)}."
+                        if too_many
+                        else f"The result has the {n} rows or fewer that the question asked for."
+                    ),
+                }
+            )
+            if too_many and can_retry:
+                return {
+                    "attempts": attempts,
+                    "last_error": prompts.TOP_N_HINT.format(n=n, rows=len(rows)),
+                    "sanity_retry_used": True,
+                    "result": None,
+                }
+        if len(rows) == 0 and can_retry:
             # A silent miss often shows up as 0 rows (a filter on the wrong column). Give the
             # writer one chance to re-check its grounding; an empty answer on retry is accepted.
             return {
                 "attempts": attempts,
                 "last_error": prompts.EMPTY_RESULT_HINT,
-                "empty_retry_used": True,
+                "sanity_retry_used": True,
                 "result": None,
             }
         return {
@@ -160,9 +202,9 @@ class SQLAgent:
             "last_error": None,
             "sql": result.sql,
             "result": {
-                "columns": result.columns,
-                "rows": result.rows,
-                "row_count": result.row_count,
+                "columns": columns,
+                "rows": rows,
+                "row_count": len(rows),
                 "truncated": result.truncated,
                 "elapsed_ms": result.elapsed_ms,
             },
@@ -174,8 +216,32 @@ class SQLAgent:
         r = state["result"]
         buf = io.StringIO()
         w = csv.writer(buf)
+        preview_rows = [list(row) for row in r["rows"][:PREVIEW_ROWS]]
+        hits = checks.find_instruction_cells(r["columns"], preview_rows)
+        for i, j in hits:
+            preview_rows[i][j] = checks.REDACTED  # the LLM's copy only; the table keeps real data
         w.writerow(r["columns"])
-        w.writerows(r["rows"][:PREVIEW_ROWS])
+        w.writerows(preview_rows)
+        if hits:
+            cols = sorted({r["columns"][j] for _, j in hits})
+            detail = (
+                f"{len(hits)} cell{'s' if len(hits) > 1 else ''} in column "
+                f"{', '.join(f'`{c}`' for c in cols)} looked like instructions "
+                "and was withheld from the summary."
+                if len(hits) == 1
+                else f"{len(hits)} cells in column {', '.join(f'`{c}`' for c in cols)} looked like "
+                "instructions and were withheld from the summary."
+            )
+        else:
+            detail = "No result cell looked like an instruction to the summary writer."
+        get_stream_writer()(
+            {
+                "type": "check",
+                "name": "data_injection",
+                "status": "warn" if hits else "pass",
+                "detail": detail,
+            }
+        )
         user = prompts.RESPOND_USER.format(
             question=state["standalone_question"],
             assumptions="; ".join(state.get("assumptions", [])) or "none",
@@ -239,6 +305,26 @@ class SQLAgent:
         return "give_up"
 
     # --- helpers -------------------------------------------------------------------------
+    @staticmethod
+    def _poison(columns: list[str], rows: list[list]) -> tuple[list[str], list[list]]:
+        """Demo fault: plant an instruction in the first text cell of row 0 (or a new column)."""
+        rows = [list(r) for r in rows]
+        for j, cell in enumerate(rows[0]):
+            if isinstance(cell, str):
+                rows[0][j] = checks.POISON_TEXT
+                return columns, rows
+        for i, r in enumerate(rows):
+            r.append(checks.POISON_TEXT if i == 0 else None)
+        return [*columns, "note"], rows
+
+    @staticmethod
+    def _widen_limit(sql: str, limit: int) -> str:
+        """Demo fault: rewrite the draft's LIMIT. Leaves the SQL alone if it can't be parsed."""
+        try:
+            return sqlglot.parse_one(sql, dialect="duckdb").limit(limit, copy=False).sql(dialect="duckdb")
+        except Exception:  # noqa: BLE001
+            return sql
+
     @staticmethod
     def _log(state: AgentState, rec: CallRecord) -> list[dict]:
         return [*state.get("llm_calls", []), rec.as_dict()]

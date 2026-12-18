@@ -39,6 +39,7 @@ class Settings(BaseSettings):
     warehouse_url: str = str(BACKEND_DIR / "data" / "tpcds_sf1.duckdb")
     catalog_path: Path = BACKEND_DIR / "semantic" / "tpcds.catalog.json"
     semantic_path: Path = BACKEND_DIR / "semantic" / "tpcds.yaml"
+    evals_dir: Path = BACKEND_DIR / "evals" / "runs"
 
     # Guardrails for executing generated SQL.
     max_result_rows: int = 500
@@ -52,6 +53,8 @@ class Settings(BaseSettings):
 
     # --- Agent behaviour -------------------------------------------------------------------
     max_sql_attempts: int = 3
+    # Lets the API accept `fault` on /api/chat (demo-only failure injection). Keep off in production.
+    demo_faults_enabled: bool = False
     max_clarifications: int = 2
     retrieval_top_tables: int = 5
 

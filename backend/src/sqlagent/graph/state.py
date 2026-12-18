@@ -17,6 +17,7 @@ class RunContext:
     """
 
     anthropic_api_key: str | None = None
+    fault: str | None = None  # demo fault injection; see checks.FAULTS
 
 
 class Turn(TypedDict):
@@ -41,7 +42,7 @@ class AgentState(TypedDict, total=False):
     sql: str | None
     attempts: int
     last_error: str | None
-    empty_retry_used: bool
+    sanity_retry_used: bool
     result: dict[str, Any] | None
     answer: str | None
     llm_calls: list[dict[str, Any]]
@@ -60,7 +61,7 @@ def new_turn(question: str) -> AgentState:
         sql=None,
         attempts=0,
         last_error=None,
-        empty_retry_used=False,
+        sanity_retry_used=False,
         result=None,
         answer=None,
         llm_calls=[],

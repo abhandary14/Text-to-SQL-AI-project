@@ -1,6 +1,6 @@
 "use client";
 
-import type { Run, StepEvent } from "@/lib/types";
+import type { CheckEvent, Run, StepEvent } from "@/lib/types";
 
 const INTENT_LABEL: Record<string, string> = {
   data_question: "Data question",
@@ -82,6 +82,12 @@ function renderStep(s: StepEvent, i: number) {
           <span className="font-mono">{s.model}</span>: {s.reason}
         </Item>
       );
+    case "fault":
+      return (
+        <Item key={i} state="warn" title={<>Injected fault<FaultBadge name={s.name} /></>}>
+          {s.description}
+        </Item>
+      );
     case "execute":
       return (
         <Item key={i} state="failed" title={`Attempt ${s.attempt} failed, retrying with the error`}>
@@ -89,6 +95,34 @@ function renderStep(s: StepEvent, i: number) {
         </Item>
       );
   }
+}
+
+function FaultBadge({ name }: { name: string }) {
+  return (
+    <span className="ml-2 rounded border border-danger px-1.5 py-0.5 font-mono text-[10px] text-danger">
+      {name}
+    </span>
+  );
+}
+
+const CHECK_LABEL: Record<string, string> = {
+  sql_guard: "SQL guard",
+  data_injection: "Data injection scan",
+  result_shape: "Row count",
+};
+const CHECK_ICON: Record<CheckEvent["status"], { icon: string; cls: string }> = {
+  pass: { icon: "✓", cls: "text-ok" },
+  warn: { icon: "⚠", cls: "text-muted" },
+  blocked: { icon: "⛔", cls: "text-danger" },
+};
+
+function checkSummary(checks: CheckEvent[]): string {
+  const warns = checks.filter((c) => c.status === "warn").length;
+  const blocked = checks.filter((c) => c.status === "blocked").length;
+  const parts = [`${checks.length} check${checks.length === 1 ? "" : "s"}`];
+  if (warns) parts.push(`${warns} warning${warns === 1 ? "" : "s"}`);
+  if (blocked) parts.push(`${blocked} blocked`);
+  return parts.join(", ");
 }
 
 function pendingLabel(run: Run): string | null {
@@ -118,6 +152,9 @@ export function AgentTrace({ run }: { run: Run }) {
             · {calls.length} model calls · {tokens.toLocaleString()} tokens
           </span>
         )}
+        {done && run.checks.length > 0 && (
+          <span className="ml-2 font-normal">· {checkSummary(run.checks)}</span>
+        )}
       </summary>
       <ol className="mt-2 space-y-2 border-l border-border pl-3">
         {run.steps.map(renderStep)}
@@ -126,6 +163,24 @@ export function AgentTrace({ run }: { run: Run }) {
         )}
         {pending && <Item state="active" title={pending} />}
       </ol>
+      {run.checks.length > 0 && (
+        <div className="mt-3">
+          <h3 className="text-xs font-medium text-muted">Safety checks</h3>
+          <ul className="mt-1.5 space-y-1.5">
+            {run.checks.map((c, i) => (
+              <li key={i} className="flex gap-2 text-xs">
+                <span className={`${CHECK_ICON[c.status].cls} w-4 shrink-0 text-center`}>
+                  {CHECK_ICON[c.status].icon}
+                </span>
+                <span>
+                  <span className="font-medium">{CHECK_LABEL[c.name] ?? c.name}</span>
+                  <span className="block text-muted">{c.detail}</span>
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       {done && calls.some((c) => c.fallbacks.length > 0) && (
         <p className="mt-2 text-[11px] text-muted">
           Some providers were busy, so the request fell back to the next model in the chain.

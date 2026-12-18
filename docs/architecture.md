@@ -169,6 +169,17 @@ Generated SQL is treated as untrusted input. Four independent layers each block 
 
 Each layer has tests, including tests that bypass the guard and hit the raw connection.
 
+### 6.1 Visible safety checks and fault injection
+
+Three detectors report to the UI as `check` events (`name`, `status` of `pass`/`warn`/`blocked`, `detail`). They are
+streamed only and not stored in state. Pure helpers live in `checks.py`.
+
+- `sql_guard` (`execute`): `pass` with the tables used and whether a row limit was applied, or `blocked` with the guard's message.
+- `result_shape` (`execute`): if the question says "top/bottom N" and the result has more than N rows, `warn` and one retry with a hint. The retry shares one `sanity_retry_used` flag with the empty-result retry, so attempts can't grow.
+- `data_injection` (`respond`): result cells that look like instructions are replaced with a placeholder in the summary prompt's copy of the data, which is wrapped in `<data>` tags. The results table keeps the real values.
+
+For demos, `POST /api/chat` accepts `fault` (`poisoned_row` or `wrong_topn`). It is rejected with 400 unless `DEMO_FAULTS_ENABLED=true`, and travels in `RunContext`, never in checkpoints. The stream then starts with a `step` event for node `fault`. `GET /api/health` reports `demo_faults`, and `GET /api/evals` lists the committed runs in `evals/runs/` (marking development sets) for the UI's Evals dialog.
+
 ## 7. LLM provider layer
 
 Nodes ask for a **role** (`router` or `sql`), never a provider. `LLMRouter` resolves the role to an ordered
@@ -215,9 +226,10 @@ next model on any error: rate limit, quota, timeout, or unparseable output.
 
 | Endpoint | Purpose |
 |---|---|
-| `POST /api/chat` | Body `{message, thread_id?}`, optional header `X-Anthropic-Key`. Returns `text/event-stream`. |
+| `POST /api/chat` | Body `{message, thread_id?, fault?}`, optional header `X-Anthropic-Key`. Returns `text/event-stream`. |
 | `GET /api/schema` | Tables, columns, descriptions and coverage for the data explorer. |
-| `GET /api/health` | Liveness plus which models are configured per role. |
+| `GET /api/health` | Liveness, which models are configured per role, and `demo_faults`. |
+| `GET /api/evals` | Summaries of the committed evaluation runs. |
 
 SSE events, in order:
 
@@ -227,6 +239,7 @@ SSE events, in order:
 | `step` | per-node summary (intent, assumptions, tables, SQL, retry error, model) | Each node completes |
 | `notice` | `{type: "fallback", model, reason}` or `{type: "waiting", seconds}` | A provider failed or is rate-limited |
 | `clarification` | `question`, `options[]` | Graph paused for the user |
+| `check` | `name`, `status`, `detail` | A safety detector ran |
 | `result` | `sql`, `columns`, `rows`, `row_count`, `truncated`, `elapsed_ms` | Query succeeded |
 | `answer` | `text`, `llm_calls[]` | Final response |
 | `error` | user-safe `message` | Provider exhaustion or internal error; details stay in server logs |

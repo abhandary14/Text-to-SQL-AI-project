@@ -1,4 +1,4 @@
-import type { SchemaResponse, ServerEvent } from "./types";
+import type { EvalRun, SchemaResponse, ServerEvent } from "./types";
 
 export const API_URL = (process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000").replace(/\/$/, "");
 
@@ -9,7 +9,7 @@ export class ApiError extends Error {}
  * EventSource only supports GET, so this parses the stream from fetch() by hand.
  */
 export async function streamChat(
-  body: { message: string; thread_id?: string | null },
+  body: { message: string; thread_id?: string | null; fault?: string | null },
   onEvent: (e: ServerEvent) => void,
   opts: { apiKey?: string | null; signal?: AbortSignal } = {},
 ): Promise<void> {
@@ -68,5 +68,18 @@ function parseBlock(block: string): ServerEvent | null {
 export async function fetchSchema(signal?: AbortSignal): Promise<SchemaResponse> {
   const res = await fetch(`${API_URL}/api/schema`, { signal });
   if (!res.ok) throw new ApiError(`Couldn't load the schema (${res.status})`);
+  return res.json();
+}
+
+export async function fetchHealth(signal?: AbortSignal): Promise<{ demo_faults: boolean }> {
+  const res = await fetch(`${API_URL}/api/health`, { signal });
+  if (!res.ok) throw new ApiError(`Couldn't reach the server (${res.status})`);
+  const json = await res.json();
+  return { demo_faults: json?.demo_faults === true };
+}
+
+export async function fetchEvals(signal?: AbortSignal): Promise<{ runs: EvalRun[] }> {
+  const res = await fetch(`${API_URL}/api/evals`, { signal });
+  if (!res.ok) throw new ApiError(`Couldn't load the evaluation runs (${res.status})`);
   return res.json();
 }

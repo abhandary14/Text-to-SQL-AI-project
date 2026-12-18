@@ -6,12 +6,20 @@ export type StepEvent =
   | { node: "retrieve"; tables: string[] }
   | { node: "write_sql"; sql: string; model: string | null }
   | { node: "execute"; error: string; attempt: number }
+  // A deliberately injected failure (demo only), emitted before any agent step.
+  | { node: "fault"; name: string; description: string }
   // Not a graph node: a provider was busy/unavailable and the next model in the chain was tried.
   | ({ node: "notice" } & Notice);
 
 export type Notice =
   | { type: "fallback"; role: string; model: string; reason: string }
   | { type: "waiting"; role: string; seconds: number };
+
+export interface CheckEvent {
+  name: string;
+  status: "pass" | "warn" | "blocked";
+  detail: string;
+}
 
 export interface QueryResult {
   sql: string;
@@ -40,6 +48,7 @@ export type ServerEvent =
   | { event: "step"; data: StepEvent }
   | { event: "notice"; data: Notice }
   | { event: "clarification"; data: Clarification }
+  | { event: "check"; data: CheckEvent }
   | { event: "result"; data: QueryResult }
   | { event: "answer"; data: { text: string; llm_calls: LlmCall[] } }
   | { event: "error"; data: { message: string } }
@@ -52,6 +61,8 @@ export interface Run {
   id: string;
   question: string;
   steps: StepEvent[];
+  checks: CheckEvent[];
+  fault?: string;
   clarifications: { question: string; options: string[]; answer?: string }[];
   result?: QueryResult;
   answer?: string;
@@ -79,4 +90,18 @@ export interface SchemaResponse {
   domain: string;
   coverage: Record<string, { date_column: string; min_date: string; max_date: string }>;
   tables: SchemaTable[];
+}
+
+/** One entry of GET /api/evals. */
+export interface EvalRun {
+  name: string;
+  date: string | null;
+  gold_set: string | null;
+  sql_models: string | null;
+  execution_accuracy: number | null;
+  cases_scored: number | null;
+  cases_total: number | null;
+  infra_failures: number | null;
+  cost_per_case_usd: number | null;
+  dev_set: boolean;
 }

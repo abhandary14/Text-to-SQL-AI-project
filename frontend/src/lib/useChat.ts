@@ -21,14 +21,16 @@ export function useChat(getApiKey: () => string | null) {
   }, []);
 
   const send = useCallback(
-    async (message: string) => {
+    async (message: string, opts?: { fault?: string }) => {
       const text = message.trim();
       if (!text || busy) return;
 
       const last = runs.at(-1);
       let runId: string;
+      let fault = opts?.fault;
       if (last?.status === "waiting") {
         runId = last.id;
+        fault = last.fault; // a resumed run keeps its injected fault
         update(runId, (r) => ({
           ...r,
           status: "running",
@@ -38,7 +40,7 @@ export function useChat(getApiKey: () => string | null) {
         }));
       } else {
         runId = crypto.randomUUID();
-        setRuns((prev) => [...prev, { id: runId, question: text, steps: [], clarifications: [], status: "running" }]);
+        setRuns((prev) => [...prev, { id: runId, question: text, steps: [], checks: [], clarifications: [], status: "running", fault }]);
       }
 
       const handle = (e: ServerEvent) => {
@@ -48,6 +50,9 @@ export function useChat(getApiKey: () => string | null) {
             break;
           case "step":
             update(runId, (r) => ({ ...r, steps: [...r.steps, e.data] }));
+            break;
+          case "check":
+            update(runId, (r) => ({ ...r, checks: [...r.checks, e.data] }));
             break;
           case "notice":
             update(runId, (r) => ({ ...r, steps: [...r.steps, { node: "notice", ...e.data }] }));
@@ -76,7 +81,7 @@ export function useChat(getApiKey: () => string | null) {
 
       abort.current = new AbortController();
       try {
-        await streamChat({ message: text, thread_id: threadId.current }, handle, {
+        await streamChat({ message: text, thread_id: threadId.current, fault: fault ?? null }, handle, {
           apiKey: getApiKey(),
           signal: abort.current.signal,
         });

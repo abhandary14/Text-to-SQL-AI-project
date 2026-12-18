@@ -6,6 +6,7 @@ POST /api/chat     {"thread_id"?: str, "message": str}  -> text/event-stream
     routes this request through Claude; the key is never stored or logged.
 GET  /api/schema   tables for the data-explorer sidebar
 GET  /api/health   liveness + which LLM providers are configured
+GET  /api/evals    summaries of the committed evaluation runs
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ import uuid
 from collections import defaultdict, deque
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -27,6 +28,7 @@ from langgraph.types import Command
 from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
 
+from sqlagent.checks import FAULTS
 from sqlagent.config import get_settings
 from sqlagent.db.warehouse import Warehouse
 from sqlagent.graph.agent import Deps, build_graph
@@ -41,6 +43,7 @@ log = logging.getLogger("sqlagent.api")
 class ChatRequest(BaseModel):
     thread_id: str | None = Field(default=None, max_length=64)
     message: str = Field(min_length=1, max_length=2000)
+    fault: Literal["poisoned_row", "wrong_topn"] | None = None  # demo failure injection
 
 
 _SECRET_PATTERNS = [
@@ -135,7 +138,45 @@ async def health(request: Request) -> dict[str, Any]:
     return {
         "status": "ok",
         "models": {"router": llm.available_models("router"), "sql": llm.available_models("sql")},
+        "demo_faults": get_settings().demo_faults_enabled,
     }
+
+
+_DEV_SETS = {"tpcds_gold.yaml", "tpcds_heldout.yaml"}
+
+
+@app.get("/api/evals")
+async def evals() -> dict[str, Any]:
+    """Summaries of the committed eval runs. Reads only the configured directory's listing."""
+    runs = []
+    root = get_settings().evals_dir
+    folders = (
+        sorted((d for d in root.iterdir() if d.is_dir()), key=lambda d: d.name, reverse=True)
+        if root.is_dir()
+        else []
+    )
+    for d in folders:
+        try:
+            summary = json.loads((d / "summary.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        meta = summary.get("meta", {})
+        gold = meta.get("gold_set")
+        runs.append(
+            {
+                "name": meta.get("name", d.name),
+                "date": meta.get("date"),
+                "gold_set": gold,
+                "sql_models": meta.get("sql_models"),
+                "execution_accuracy": summary.get("execution_accuracy"),
+                "cases_scored": summary.get("cases_scored"),
+                "cases_total": summary.get("cases_total"),
+                "infra_failures": summary.get("infra_failures"),
+                "cost_per_case_usd": summary.get("cost_per_case_usd"),
+                "dev_set": gold in _DEV_SETS,
+            }
+        )
+    return {"runs": runs}
 
 
 @app.get("/api/schema")
@@ -168,6 +209,8 @@ async def chat(
     request: Request,
     x_anthropic_key: str | None = Header(default=None),
 ) -> EventSourceResponse:
+    if body.fault and not get_settings().demo_faults_enabled:
+        raise HTTPException(400, "Demo faults are disabled on this server.")
     byo_key = (x_anthropic_key or "").strip() or None
     if byo_key and not byo_key.startswith("sk-ant-"):
         raise HTTPException(400, "That doesn't look like an Anthropic API key.")
@@ -184,18 +227,25 @@ async def chat(
     graph_input = Command(resume=body.message) if resuming else new_turn(body.message)
 
     return EventSourceResponse(
-        _stream(graph, graph_input, config, RunContext(anthropic_api_key=byo_key), thread_id)
+        _stream(
+            graph, graph_input, config, RunContext(anthropic_api_key=byo_key, fault=body.fault), thread_id
+        )
     )
 
 
 async def _stream(graph, graph_input, config, context: RunContext, thread_id: str) -> AsyncIterator[dict]:
     yield _event("thread", {"thread_id": thread_id})
+    if context.fault:
+        yield _event("step", {"node": "fault", "name": context.fault, "description": FAULTS[context.fault]})
     try:
         async for mode, chunk in graph.astream(
             graph_input, config, context=context, stream_mode=["updates", "custom"]
         ):
             if mode == "custom":  # e.g. {"type": "fallback", "model": ..., "reason": ...}
-                yield _event("notice", chunk)
+                if isinstance(chunk, dict) and chunk.get("type") == "check":
+                    yield _event("check", {k: chunk.get(k) for k in ("name", "status", "detail")})
+                else:
+                    yield _event("notice", chunk)
                 continue
             for node, update in chunk.items():
                 if node == "__interrupt__":
